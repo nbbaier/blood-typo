@@ -1,0 +1,81 @@
+/// `blood-typo.toml`, at the top of the repository.
+namespace typo
+
+pub const SETTINGS_FILE: str = "blood-typo.toml"
+
+pub struct SettingsError { pub message: str }
+
+pub struct Settings {
+    pub rules: Rules
+    pub exclude: Vec<walk.Glob>
+}
+
+pub fn Settings.empty() -> Settings { Settings { rules: Rules.empty(), exclude: [] } }
+
+priv fn strings(value: toml.Value, key: str) -> Vec<str> fails { SettingsError } {
+    let out: Vec<str> = []
+    match value {
+        .Array { items } => for item in items {
+            match item {
+                .Str { v: s } => out.push(s.clone()),
+                _ => fail SettingsError { message: "`$key` must be a list of strings" },
+            }
+        },
+        _ => fail SettingsError { message: "`$key` must be a list of strings" },
+    }
+    out
+}
+
+pub fn parse_settings(text: str) -> Settings fails { SettingsError } {
+    let settings = Settings.empty()
+    let root = toml.parse(text) catch { e => fail SettingsError { message: "line ${e.line}: ${e.msg}" } }
+    let .Table { entries } = root else { return settings }
+    for entry in entries {
+        let key = entry.key.clone()
+        match entry.key {
+            "allow" => for w in strings(entry.value, key)? { settings.rules.allow.insert(std.text.ascii_lower_str(w)) },
+            "exclude" => for g in strings(entry.value, key)? { settings.exclude.push(walk.Glob.parse(g)) },
+            "locale" => {
+                let name = if entry.value is .Str { v } { v.clone() } else { "" }
+                settings.rules.locale = match name {
+                    "en" => .Any,
+                    "en-us" => .American,
+                    "en-gb" => .British,
+                    _ => fail SettingsError { message: "`locale` must be \"en\", \"en-us\" or \"en-gb\"" },
+                }
+            },
+            _ => fail SettingsError { message: "unknown setting `$key`; there are `allow`, `exclude` and `locale`" },
+        }
+    }
+    settings
+}
+
+/// Whether the `exclude` setting covers `path`, or a folder it is in.
+pub fn Settings.excludes(s: Settings, path: str) -> bool {
+    if s.exclude.is_empty() { return false }
+    for g in s.exclude {
+        if g.matches(path, walk.EntryKind.File) { return true }
+        for i in 0..path.len() {
+            if path.byte(i) == '/' && g.matches(path[0..i], walk.EntryKind.Dir) { return true }
+        }
+    }
+    false
+}
+
+/// Adds words to the `allow` list, keeping comments and everything else as it is.
+pub fn add_allowed(text: str, words: Vec<str>) -> str fails { SettingsError } {
+    let have: Vec<str> = []
+    let settings = parse_settings(text)?
+    let root = toml.parse(text) catch { e => fail SettingsError { message: "line ${e.line}: ${e.msg}" } }
+    if root.get_array("allow") is .Some(items) {
+        for i in items { if i is .Str { v: s } { have.push(s.clone()) } }
+    }
+    for w in words {
+        let lower = std.text.ascii_lower_str(w)
+        if !settings.rules.allow.contains(lower) && !have.contains(lower) { have.push(lower) }
+    }
+    have.sort()
+    let list = ""
+    for w in have { list.push(if list.is_empty() { "\"$w\"" } else { ", \"$w\"" }) }
+    toml.set_value(text, "allow", "[$list]") catch { _ => fail SettingsError { message: "could not add to `allow`" } }
+}

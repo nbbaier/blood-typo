@@ -1,0 +1,81 @@
+/// Everything asked of `git`. The `git` command is used rather than reading the repository
+/// directly, so that hooks (which may point it at a temporary index), filters, line-ending rules
+/// and the user's ignore file all count.
+namespace typo
+
+/// `git` failed, or there is no repository here.
+pub struct GitError { pub message: str }
+
+/// Diffs and file lists beyond this are cut short.
+const MAX_OUTPUT: u64 = 1_000_000_000
+
+pub fn git(folder: str, args: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { GitError } {
+    let cmd = std.sys.command("git")
+    for a in ["--no-optional-locks", "-c", "core.quotePath=false", "-C"] { cmd.args.push(a.clone()) }
+    cmd.args.push(folder.clone())
+    for a in args { cmd.args.push(a.clone()) }
+    let out = std.sys.run_bytes(cmd, MAX_OUTPUT) catch {
+        std.sys.IoError { .. } => fail GitError { message: "could not run git" }
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        let said = std.text.from_utf8_lossy(out.stderr.view_of()).trim()
+        fail GitError { message: if said.is_empty() { "git failed" } else { said } }
+    }
+    out.stdout.view_of().to_vec()
+}
+
+/// The top folder of the repository around the current folder, or `.None` outside of one.
+pub fn find_root() -> Option<str> needs { std.sys.Process } {
+    let out = git(".", ["rev-parse", "--show-toplevel"]) catch { GitError { .. } => return .None }
+    let root = std.text.from_utf8_lossy(out.view_of()).trim()
+    if root.is_empty() { .None } else { .Some(root) }
+}
+
+priv const DIFF: [str; 10] = [
+    "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", "--src-prefix=a/",
+    "--dst-prefix=b/", "--diff-filter=d", "--ignore-submodules",
+]
+
+/// The diff of what is staged, or of everything not committed yet.
+pub fn read_diff(root: str, staged: bool) -> Vec<u8> needs { std.sys.Process } fails { GitError } {
+    let args: Vec<str> = []
+    for a in DIFF { args.push(a.clone()) }
+    if staged {
+        args.push("--cached")
+    } else {
+        let head = try { let _ = git(root, ["rev-parse", "--verify", "--quiet", "HEAD"])?; "HEAD" } catch {
+            // No commits yet: compare with an empty folder.
+            GitError { .. } => std.text.from_utf8_lossy(git(root, ["hash-object", "-t", "tree", "/dev/null"])?.view_of()).trim(),
+        }
+        args.push(head)
+    }
+    git(root, args)?
+}
+
+priv fn split_nul(data: Vec<u8>) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = data.view_of()
+    let start: u64 = 0
+    while start < bytes.len {
+        let end = std.bytes.find_byte(bytes, start, bytes.len, 0)
+        out.push(std.text.from_utf8_lossy(bytes[start..end]))
+        start = end + 1
+    }
+    out
+}
+
+/// Files that are neither tracked nor ignored.
+pub fn untracked(root: str) -> Vec<str> needs { std.sys.Process } fails { GitError } {
+    split_nul(git(root, ["ls-files", "-z", "--others", "--exclude-standard"])?)
+}
+
+pub fn tracked(root: str) -> Vec<str> needs { std.sys.Process } fails { GitError } {
+    split_nul(git(root, ["ls-files", "-z"])?)
+}
+
+/// The character that starts a comment in a commit message being written.
+pub fn comment_char(root: str) -> str needs { std.sys.Process } {
+    let out = git(root, ["config", "--get", "core.commentChar"]) catch { GitError { .. } => return "#" }
+    let c = std.text.from_utf8_lossy(out.view_of()).trim()
+    if c.is_empty() || c == "auto" { "#" } else { c }
+}

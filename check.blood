@@ -1,0 +1,364 @@
+/// Decides what is wrong with a word. Two kinds of finding, kept apart everywhere: certain (on the
+/// list of known misspellings) and suspected (unknown, and close to a word the repository uses).
+namespace typo
+
+@derive(Eq, Show, Copy)
+pub enum Kind {
+    /// Type A: a known misspelling.
+    Certain
+    /// Type B: unknown, rare here, and one edit from a common word.
+    Suspected
+    /// In a commit message: neither the dictionary nor the repository has it. Reported as type B.
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct Finding {
+    pub kind: Kind
+    /// Path to print, relative to the current folder.
+    pub path: str
+    /// 1-based.
+    pub line: u64
+    /// Byte offset in the line.
+    pub at: u64
+    /// 1-based, in characters.
+    pub column: u64
+    /// As written.
+    pub word: str
+    /// Best first.
+    pub fixes: Vec<str>
+    /// How often the word and its first fix appear in the repository.
+    pub seen: u64 = 0
+    pub fix_seen: u64 = 0
+}
+
+/// Which kinds of finding to look for.
+@derive(Eq, Show, Copy)
+pub enum Depth {
+    /// Known misspellings only: whole files.
+    CertainOnly
+    /// Also words that may be typos: changed lines.
+    Suspects
+    /// Also every unknown word: commit messages.
+    Unknowns
+}
+
+pub struct Rules {
+    pub locale: Locale = Locale.Any
+    /// Lowercase.
+    pub allow: Set<str>
+}
+
+pub fn Rules.empty() -> Rules { Rules { allow: Set.new() } }
+
+/// A type B candidate. Whether it is reported depends on how often the repository uses it.
+pub struct Suspect {
+    pub finding: Finding
+    pub word: Vec<u8>
+    pub options: Vec<Vec<u8>>
+}
+
+pub struct Results {
+    pub certain: Vec<Finding>
+    pub suspects: Vec<Suspect>
+}
+
+/// Where a file's findings start, to take them back out with [[Results.rewind]].
+pub fn Results.mark(r: Results) -> (u64, u64) { (r.certain.len(), r.suspects.len()) }
+
+pub fn Results.rewind(mut r: Results, mark: (u64, u64)) {
+    r.certain.truncate(mark.0)
+    r.suspects.truncate(mark.1)
+}
+
+pub fn Results.empty() -> Results { Results { certain: [], suspects: [] } }
+
+/// Reused between lines so a file costs no allocation per word.
+pub struct Scratch {
+    priv words: Vec<Word>
+    priv lower: Vec<u8>
+}
+
+pub fn Scratch.new() -> Scratch { Scratch { words: [], lower: [] } }
+
+/// Shorter words are too often abbreviations.
+const MIN_SUSPECT: u64 = 5
+
+priv fn char_column(line: [u8], at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..at { if line[i] < 0x80 || line[i] >= 0xC0 { n += 1 } }
+    n
+}
+
+priv fn lower_into(text: [u8], mut out: Vec<u8>) {
+    out.clear()
+    for c in text { out.push(c | 32) }
+}
+
+fn is_allowed(rules: Rules, word: [u8], run: [u8]) -> bool {
+    if rules.allow.is_empty() { return false }
+    let lower: Vec<u8> = []
+    lower_into(word, mut lower)
+    if rules.allow.contains(std.text.from_utf8_lossy(lower.view_of())) { return true }
+    lower_into(run, mut lower)
+    rules.allow.contains(std.text.from_utf8_lossy(lower.view_of()))
+}
+
+/// Whether the word is surrounded by spaces, as in prose. Three letters inside an identifier are
+/// more often an abbreviation than `teh`.
+priv fn stands_alone(line: [u8], w: Word) -> bool {
+    if w.start > 0 && line[w.start - 1] != ' ' { return false }
+    if w.end == line.len { return true }
+    let c = line[w.end]
+    c == ' ' || ((c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?') && (w.end + 1 == line.len || line[w.end + 1] == ' '))
+}
+
+/// Text cut off with `…` or `...` ends in half a word.
+priv fn is_cut_off(line: [u8], w: Word) -> bool {
+    let rest = line[w.end..line.len]
+    std.bytes.starts_with(rest, "…") || std.bytes.starts_with(rest, "...")
+}
+
+/// `**C**reate` and `[Cc]reate`: the first letter stands apart.
+priv fn is_after_initial(line: [u8], w: Word) -> bool {
+    let i = w.start
+    if i > 0 && line[i - 1] == ']' { return true }
+    while i > 0 && line[i - 1] == '*' { i -= 1 }
+    i < w.start && i > 0 && is_letter(line[i - 1])
+}
+
+priv fn is_all_upper(word: [u8]) -> bool {
+    for c in word { if !is_upper(c) { return false } }
+    true
+}
+
+/// `\release` in a comment is a path, not the escape `\r` and `elease`.
+priv fn is_path_part(word: [u8], escape: u8) -> bool {
+    if escape == 0 { return false }
+    let whole: Vec<u8> = [escape | 32]
+    for c in word { whole.push(c) }
+    in_dictionary(whole.view_of())
+}
+
+/// `recieve`, `Recieve` and `RECIEVE` get the correction in the same case.
+pub fn match_case(fix: str, word: [u8]) -> str {
+    let uppers: u64 = 0
+    for c in word { if is_upper(c) { uppers += 1 } }
+    if uppers == 0 { return fix.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let letters: [u8] = fix
+    for c in letters {
+        let raise = is_lower(c) && (i == 0 || (uppers == word.len && word.len > 1))
+        out.push(if raise { c - 32 } else { c })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether the word reads as a name: capitalized in the middle of a sentence.
+priv fn is_name(line: [u8], w: Word) -> bool {
+    if !is_upper(line[w.start]) || w.start != w.run_start || w.end != w.run_end { return false }
+    if w.end - w.start < 2 || is_upper(line[w.start + 1]) { return false }
+    let i = w.start
+    while i > 0 && (line[i - 1] == ' ' || line[i - 1] == '(' || line[i - 1] == '[' || line[i - 1] == '"') { i -= 1 }
+    if i == 0 { return w.start > 0 && line[w.start - 1] == '[' }
+    let before = line[i - 1]
+    before != '.' && before != '!' && before != '?' && before != ':' && before != '*' && before != '#' && before != '-' && before != '|' && before != '>' && before != '\t'
+}
+
+priv fn is_comment(line: [u8]) -> bool {
+    let i: u64 = 0
+    while i < line.len && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    let rest = line[i..line.len]
+    for mark in ["//", "#", "*", "/*", ";", "--", "%"] { if std.bytes.starts_with(rest, mark) { return true } }
+    false
+}
+
+/// Whether the word is all there is between two quotes: usually the name of a package, command or
+/// setting.
+priv fn is_quoted(line: [u8], w: Word) -> bool {
+    if w.run_start == 0 || w.run_end >= line.len { return false }
+    let q = line[w.run_start - 1]
+    (q == '"' || q == '\'' || q == '`') && line[w.run_end] == q
+}
+
+/// Checks one line and adds what it finds to `out`.
+pub fn check_line(
+    line: [u8], number: u64, path: str, kind: FileKind, backslash: Backslash, depth: Depth, rules: Rules,
+    mut scratch: Scratch, mut out: Results,
+) {
+    let max = if kind is .Docs { MAX_DOCS_LINE } else { MAX_CODE_LINE }
+    if line.len > max { return }
+    scratch.words.clear()
+    split_line(line, backslash, mut scratch.words)
+    for i in 0..scratch.words.len() {
+        let w = scratch.words[i]
+        let n = w.end - w.start
+        if n < 3 || n > 60 { continue }
+        lower_into(line[w.start..w.end], mut scratch.lower)
+        let word = scratch.lower.view_of()
+        let certain = is_misspelling(word, rules.locale)
+        if !certain && (depth is .CertainOnly || n < 4 || in_dictionary(word)) { continue }
+        if is_cut_off(line, w) || is_after_initial(line, w) || is_path_part(word, w.escape) { continue }
+        if is_allowed(rules, line[w.start..w.end], line[w.run_start..w.run_end]) { continue }
+        if certain {
+            if n <= 5 && (w.digit || w.escape != 0) { continue }
+            if n == 3 && !stands_alone(line, w) { continue }
+            if n <= 4 && is_all_upper(line[w.start..w.end]) { continue }
+            if n <= 5 && kind is .Docs && is_name(line, w) { continue }
+            let fixes: Vec<str> = []
+            for f in corrections(word, rules.locale) { fixes.push(match_case(f, line[w.start..w.end])) }
+            out.certain.push(new_finding(.Certain, line, number, path, w, move fixes))
+            continue
+        }
+        if w.digit { continue }
+        // `JSONH` in `requireJSONHEntry` is an acronym and an initial.
+        if w.end - w.start < w.run_end - w.run_start && is_all_upper(line[w.start..w.end]) { continue }
+        let unknown = depth is .Unknowns
+        if n < MIN_SUSPECT && !unknown { continue }
+        if (kind is .Docs || is_comment(line)) && is_name(line, w) { continue }
+        if is_quoted(line, w) || is_inflected(word) { continue }
+        if !unknown && is_coined(word) { continue }
+        let options = neighbours(word)
+        // A message is prose, so a made-up name counts only when nothing real is close to it.
+        if options.is_empty() && (!unknown || is_coined(word)) { continue }
+        out.suspects.push(Suspect {
+            finding: new_finding(if unknown { .Unknown } else { .Suspected }, line, number, path, w, []),
+            word: word.to_vec(), options: move options,
+        })
+    }
+}
+
+priv fn new_finding(kind: Kind, line: [u8], number: u64, path: str, w: Word, move fixes: Vec<str>) -> Finding {
+    Finding {
+        kind, path: path.clone(), line: number, at: w.start, column: char_column(line, w.start),
+        word: std.text.from_utf8_lossy(line[w.start..w.end]), fixes: move fixes,
+    }
+}
+
+/// Fewer words than this say little about what a file holds.
+const MIN_SAMPLE: u64 = 20
+
+/// How many of a file's words the dictionary knows.
+@derive(Copy)
+pub struct Sample { words: u64 = 0, unknown: u64 = 0 }
+
+pub fn Sample.add_line(mut s: Sample, line: [u8], backslash: Backslash, mut scratch: Scratch) {
+    if line.len > MAX_DOCS_LINE || s.words > 5000 { return }
+    scratch.words.clear()
+    split_line(line, backslash, mut scratch.words)
+    for i in 0..scratch.words.len() {
+        let w = scratch.words[i]
+        if w.end - w.start < 3 { continue }
+        lower_into(line[w.start..w.end], mut scratch.lower)
+        s.words += 1
+        if !in_dictionary(scratch.lower.view_of()) { s.unknown += 1 }
+    }
+}
+
+/// Puzzle input, encoded data or another language: most of it looks misspelled, so nothing that
+/// is found there means much.
+pub fn Sample.is_data(s: Sample) -> bool { s.words >= MIN_SAMPLE && s.unknown * 5 > s.words * 2 }
+
+/// Whether a file says at its top that a program wrote it.
+pub fn is_generated(data: [u8]) -> bool {
+    let top = std.text.lower(std.text.from_utf8_lossy(data[0..std.num.min(data.len, 600)]))
+    top.contains("generated by") || top.contains("@generated") || top.contains("automatically generated")
+        || top.contains("auto-generated") || top.contains("autogenerated") || top.contains("code generated")
+}
+
+/// Runs `f` on each line of `data` with its 1-based number, without the line end.
+pub fn each_line(data: [u8], f: |[u8], u64| -> ()) {
+    let start: u64 = 0
+    let number: u64 = 1
+    while start < data.len {
+        let end = std.bytes.find_byte(data, start, data.len, '\n')
+        let stop = if end > start && data[end - 1] == '\r' { end - 1 } else { end }
+        f(data[start..stop], number)
+        start = end + 1
+        number += 1
+    }
+}
+
+/// The words whose use in the repository decides which suspects to report, each with a number.
+pub struct Wanted {
+    priv numbers: Map<Vec<u8>, ()>
+    /// Bit `n` is set when a wanted word has `n` letters, and when one starts with letter `n`:
+    /// nearly every word in a file is ruled out by these.
+    priv lengths: u64 = 0
+    priv firsts: u64 = 0
+}
+
+pub fn Wanted.of(suspects: Vec<Suspect>) -> Wanted {
+    let w = Wanted { numbers: Map.new() }
+    for s in suspects {
+        w.add(s.word)
+        for o in s.options { w.add(o) }
+    }
+    w
+}
+
+priv fn Wanted.add(mut w: Wanted, word: Vec<u8>) {
+    w.lengths |= 1u64 << (word.len() & 63)
+    w.firsts |= 1u64 << (word[0] & 63).to_u64()
+    w.numbers.insert(word.clone(), ())
+}
+
+/// One count per wanted word, all zero.
+pub fn Wanted.zeros(w: Wanted) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..w.numbers.len() { out.push(0) }
+    out
+}
+
+/// Counts the wanted words in `data`.
+pub fn Wanted.count(w: Wanted, data: [u8], backslash: Backslash, mut scratch: Scratch, mut counts: Vec<u64>) {
+    each_line(data) { line, _number =>
+        if line.len <= MAX_DOCS_LINE {
+            scratch.words.clear()
+            split_line(line, backslash, mut scratch.words)
+            for i in 0..scratch.words.len() {
+                let found = scratch.words[i]
+                if w.lengths >> ((found.end - found.start) & 63) & 1 == 0 { continue }
+                if w.firsts >> ((line[found.start] | 32) & 63).to_u64() & 1 == 0 { continue }
+                lower_into(line[found.start..found.end], mut scratch.lower)
+                if w.numbers.index_of_slice_opt(scratch.lower.view_of()) is .Some(at) { counts[at] += 1 }
+            }
+        }
+    }
+}
+
+pub fn Wanted.get(w: Wanted, counts: Vec<u64>, word: Vec<u8>) -> u64 {
+    match w.numbers.index_of_slice_opt(word.view_of()) { .Some(at) => counts[at], .None => 0 }
+}
+
+/// How often a suspected word may appear before it counts as one of the repository's own words.
+const MAX_SEEN: u64 = 2
+/// How many times more common than the word its correction has to be.
+const MIN_RATIO: u64 = 5
+
+/// Turns a suspect into a finding, or `.None` when the repository's own use clears it.
+pub fn judge(move s: Suspect, wanted: Wanted, counts: Vec<u64>) -> Option<Finding> {
+    let Suspect { finding, word, options } = move s
+    let seen = wanted.get(counts, word)
+    let unknown = finding.kind is .Unknown
+    if unknown && seen > 0 { return .None }
+    if seen > MAX_SEEN { return .None }
+    let best: u64 = 0
+    let fix: Vec<u8> = []
+    for o in options {
+        let n = wanted.get(counts, o)
+        if n > best { best = n; fix = o.clone() }
+    }
+    finding.seen = seen
+    if best >= MIN_RATIO * std.num.max(seen, 1) {
+        finding.fix_seen = best
+        finding.fixes = [match_case(std.text.from_utf8_lossy(fix.view_of()), finding.word)]
+    } else if !unknown {
+        return .None
+    } else if options.len() == 1 {
+        finding.fixes = [match_case(std.text.from_utf8_lossy(options[0].view_of()), finding.word)]
+    }
+    .Some(move finding)
+}

@@ -1,0 +1,210 @@
+/// Splits a line of code or prose into words, leaving out what isn't language: URLs, emails,
+/// hashes, encoded data and escapes.
+namespace typo
+
+/// One word of a line. `start..end` are byte offsets.
+@derive(Eq, Show, Copy)
+pub struct Word {
+    pub start: u64
+    pub end: u64
+    /// The unbroken run of letters it was cut from: all of `parseHTMLTokens` for `Tokens`.
+    pub run_start: u64
+    pub run_end: u64
+    /// The letter of an escape right before it: `n` for `World` in `Hello\nWorld`, otherwise 0.
+    pub escape: u8 = 0
+    /// A digit touches it, as in `secur32`.
+    pub digit: bool = false
+}
+
+/// What a backslash means in this file.
+@derive(Eq, Show, Copy)
+pub enum Backslash {
+    /// It starts an escape: the letter after it is not part of a word.
+    Escape
+    /// It starts a command, as in TeX: the word after it is whole.
+    Command
+}
+
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_letter(c: u8) -> bool { is_lower(c | 32) }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_hex(c: u8) -> bool { is_digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'f') }
+/// The characters of base64 and hashes.
+priv fn is_code(c: u8) -> bool { is_letter(c) || is_digit(c) || c == '+' || c == '/' || c == '=' || c == '_' || c == '-' }
+priv fn is_mail(c: u8) -> bool { is_letter(c) || is_digit(c) || c == '.' || c == '_' || c == '-' || c == '+' || c == '%' }
+priv fn ends_url(c: u8) -> bool {
+    c <= ' ' || c == '"' || c == '\'' || c == '<' || c == '>' || c == '`' || c == ')' || c == ']' || c == '|'
+}
+
+/// How many bytes the character at `i` has, and whether it is a letter. Accented and non-Latin
+/// letters are letters; typographic punctuation, symbols and emoji are not.
+priv fn wide(line: [u8], i: u64) -> (u64, bool) {
+    let c = line[i]
+    let n: u64 = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC0 { 2 } else { return (1, false) }
+    if i + n > line.len { return (1, false) }
+    let letter = match n {
+        // U+0080..U+00BF is Latin-1 punctuation.
+        2 => c >= 0xC3,
+        // U+2000..U+2FFF and U+3000..U+303F, and U+FE00..U+FFFF, are punctuation and symbols.
+        3 => c != 0xE2 && !(c == 0xE3 && line[i + 1] == 0x80) && c != 0xEF,
+        _ => false,
+    }
+    (n, letter)
+}
+
+/// Whether `token` is a hash, a UUID or base64 rather than words.
+priv fn is_encoded(token: [u8]) -> bool {
+    if token.len < 7 { return false }
+    let digits: u64 = 0
+    let uppers: u64 = 0
+    let lowers: u64 = 0
+    let hex = true
+    for c in token {
+        if is_digit(c) { digits += 1 }
+        else if is_upper(c) { uppers += 1 }
+        else if is_lower(c) { lowers += 1 }
+        if !is_hex(c) && c != '-' { hex = false }
+    }
+    if hex && digits > 0 { return true }
+    token.len >= 32 && digits >= 3 && uppers >= 3 && lowers >= 3
+}
+
+/// Finds the end of an escape that starts at `i`, and the letter it ended with, if any.
+priv fn skip_escape(line: [u8], i: u64) -> (u64, u8) {
+    let n = line.len
+    let at = i + 1
+    if at >= n { return (n, 0) }
+    let c = line[at]
+    if !is_letter(c) && !is_digit(c) { return (at + 1, 0) }
+    let end = at + 1
+    if c == 'x' {
+        while end < n && end < at + 3 && is_hex(line[end]) { end += 1 }
+    } else if c == 'u' || c == 'U' {
+        if end < n && line[end] == '{' {
+            while end < n && line[end] != '}' { end += 1 }
+            return (std.num.min(end + 1, n), 0)
+        }
+        while end < n && end < at + 5 && is_hex(line[end]) { end += 1 }
+    } else if is_digit(c) {
+        while end < n && end < at + 3 && is_digit(line[end]) { end += 1 }
+    }
+    // A terminal color such as `\x1b[1;31m`.
+    let color = end
+    if color < n && line[color] == '[' {
+        color += 1
+        while color < n && (is_digit(line[color]) || line[color] == ';' || line[color] == '?') { color += 1 }
+        if color < n && is_letter(line[color]) && (c == 'x' || c == 'u' || c == 'e' || c == '0') { return (color + 1, 0) }
+    }
+    (end, if end == at + 1 && is_letter(c) { c } else { 0 })
+}
+
+/// Appends the words of `line` to `out`. `line` has no line end.
+pub fn split_line(line: [u8], backslash: Backslash, mut out: Vec<Word>) {
+    let n = line.len
+    let first = out.len()
+    let i: u64 = 0
+    let escape = 0u8
+    // The end of the last token checked by `is_encoded`, so each token is measured once.
+    let checked: u64 = 0
+    while i < n {
+        let c = line[i]
+        if is_letter(c) || is_digit(c) {
+            if i >= checked && escape == 0 {
+                let end = i
+                while end < n && is_code(line[end]) { end += 1 }
+                checked = end
+                if is_encoded(line[i..end]) { i = end; continue }
+            }
+            if is_digit(c) { escape = 0; i += 1; continue }
+            let run_end = i
+            let plain = i == 0 || line[i - 1] < 0x80 || !after_wide_letter(line, i)
+            while run_end < n {
+                if is_letter(line[run_end]) { run_end += 1; continue }
+                if line[run_end] < 0x80 { break }
+                let (bytes, letter) = wide(line, run_end)
+                if !letter { break }
+                plain = false
+                run_end += bytes
+            }
+            let hex_color = i > 0 && line[i - 1] == '#' && (run_end - i == 6 || run_end - i == 3) && all_hex(line[i..run_end])
+            if plain && !hex_color { split_run(line, i, run_end, escape, mut out) }
+            escape = 0
+            i = run_end
+            if i + 2 < n && line[i] == ':' && line[i + 1] == '/' && line[i + 2] == '/' {
+                if out.len() > first && out[out.len() - 1].run_end == i { drop_from(mut out, first, out[out.len() - 1].run_start) }
+                while i < n && !ends_url(line[i]) { i += 1 }
+            }
+            continue
+        }
+        escape = 0
+        if c == '\\' && backslash is .Escape {
+            let (end, letter) = skip_escape(line, i)
+            i = end
+            escape = letter
+        } else if c == 0x1B {
+            let end = i + 1
+            if end < n && line[end] == '[' {
+                end += 1
+                while end < n && !is_letter(line[end]) { end += 1 }
+                end = std.num.min(end + 1, n)
+            }
+            i = end
+        } else if c == '@' && i > 0 && is_mail(line[i - 1]) && i + 1 < n && is_mail(line[i + 1]) {
+            let from = i
+            while from > 0 && is_mail(line[from - 1]) { from -= 1 }
+            drop_from(mut out, first, from)
+            i += 1
+            while i < n && is_mail(line[i]) { i += 1 }
+        } else if c >= 0x80 {
+            i += wide(line, i).0
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn all_hex(s: [u8]) -> bool {
+    for c in s { if !is_hex(c) { return false } }
+    true
+}
+
+/// Whether the character that ends just before `i` is an accented or non-Latin letter.
+priv fn after_wide_letter(line: [u8], i: u64) -> bool {
+    let at = i - 1
+    while at > 0 && line[at] >= 0x80 && line[at] < 0xC0 { at -= 1 }
+    let (bytes, letter) = wide(line, at)
+    letter && at + bytes == i
+}
+
+/// Drops the words of this line that start at or after `from`.
+priv fn drop_from(mut out: Vec<Word>, first: u64, from: u64) {
+    let n = out.len()
+    while n > first && out[n - 1].start >= from { n -= 1 }
+    out.truncate(n)
+}
+
+/// `parseHTMLTokens` is `parse`, `HTML` and `Tokens`; `URLs` is `URL`.
+priv fn split_run(line: [u8], start: u64, end: u64, escape: u8, mut out: Vec<Word>) {
+    let digit = (start > 0 && is_digit(line[start - 1])) || (end < line.len && is_digit(line[end]))
+    let i = start
+    while i < end {
+        let j = i
+        while j < end && is_upper(line[j]) { j += 1 }
+        let uppers = j - i
+        let next = j
+        if uppers <= 1 {
+            while j < end && is_lower(line[j]) { j += 1 }
+            next = j
+        } else if j < end {
+            let lowers = j
+            while lowers < end && is_lower(line[lowers]) { lowers += 1 }
+            if lowers == j + 1 && line[j] == 's' { next = lowers } else { j -= 1; next = j }
+        }
+        out.push(Word {
+            start: i, end: j, run_start: start, run_end: end,
+            escape: if i == start { escape } else { 0 }, digit,
+        })
+        i = next
+    }
+}

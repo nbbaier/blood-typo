@@ -1,0 +1,429 @@
+/// Command line, and the order things happen in.
+namespace typo
+
+priv const VERSION: str = "blood-typo 0.1.0 (Blood)"
+
+/// Finds misspellings in code, docs and commit messages.
+@derive(cli.Command)
+priv enum Args {
+    @cli.Command(root: true, help: "Check what is not committed yet, or PATHs. Type A is a known misspelling; type B is a guess")
+    Check {
+        @cli.Command(help: "Check only what is staged (for a pre-commit hook)") staged: bool,
+        @cli.Command(last_wins: true, value_name: "FILE", help: "Check a commit message (for a commit-msg hook)") message: Option<str>,
+        @cli.Command(help: "Correct type A findings that have one possible correction") fix: bool,
+        @cli.Command(help: "Fail on type B findings too") strict: bool,
+        @cli.Command(help: "Print one JSON object per finding") json: bool,
+        @cli.Command(positional: true, value_name: "PATH", help: "Whole files or folders to check") paths: Vec<str>,
+    },
+    @cli.Command(help: "Explain why WORD is reported or not")
+    Why { @cli.Command(positional: true, value_name: "WORD", help: "Word to explain") word: str },
+    @cli.Command(help: "Add WORDs to this project's allowed list")
+    Allow { @cli.Command(positional: true, value_name: "WORD", help: "Words to allow") words: Vec<str> },
+}
+
+/// Something stopped the run; it ends with exit code 2.
+priv struct Stop { message: str }
+
+/// The project being checked.
+priv struct Project {
+    /// Its top folder: the repository's, or the current folder outside of one.
+    root: str
+    is_repo: bool
+    settings: Settings
+}
+
+priv fn open_project() -> Project needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let found = find_root()
+    let is_repo = found is .Some(_)
+    let root: str = (found ?? ".").clone()
+    let file = std.path.join(root, SETTINGS_FILE)
+    let text = try { if std.sys.Fs.exists(file)? { std.sys.Fs.read_text(file)? } else { "" } } catch {
+        _ => fail Stop { message: "could not read $file" },
+    }
+    let settings = parse_settings(text) catch { SettingsError { message } => fail Stop { message: "$file: $message" } }
+    Project { root, is_repo, settings }
+}
+
+/// `path` as it is best printed from the current folder.
+priv fn shown(p: Project, path: str, here: str) -> str {
+    if here.is_empty() { path.clone() } else { std.path.relative(here, std.path.join(p.root, path)) }
+}
+
+/// The current folder, or `""` when it is the project's top folder.
+priv fn current_folder(p: Project) -> str needs { std.sys.Fs } {
+    match (try std.path.resolve(".")).ok() {
+        .Some(here) => if !p.is_repo || here == p.root { "" } else { here },
+        .None => "",
+    }
+}
+
+/// One thread's share of the work, joined at the end.
+priv struct Tally { counts: Vec<u64> }
+
+/// How often the repository's tracked files use each wanted word.
+priv fn count_repo(p: Project, wanted: Wanted) -> Vec<u64> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    let files = tracked(p.root) catch { GitError { message } => fail Stop { message } }
+    let total = std.sync.Mutex.new(Tally { counts: wanted.zeros() })
+    let width = std.num.max(std.tasks.Tasks.width(), 1)
+    // Each worker takes every `width`th file.
+    std.tasks.for_n_unordered(width, width) { worker =>
+        let counts = wanted.zeros()
+        let scratch = Scratch.new()
+        let i = worker
+        while i < files.len() {
+            let path = files[i]
+            i += width
+            if is_skipped(path) { continue }
+            let data = std.sys.Fs.read_regular_bounded(std.path.join(p.root, path), MAX_FILE) catch { std.sys.IoError { .. } => continue }
+            if !is_binary(data.view_of()) { wanted.count(data.view_of(), backslash_in(path), mut scratch, mut counts) }
+        }
+        total.with { mut t => for k in 0..counts.len() { t.counts[k] += counts[k] } }
+    }
+    std.sync.Mutex.into_inner(move total).counts
+}
+
+/// Clears the suspects that the repository's own words explain.
+priv fn judge_all(
+    p: Project, move suspects: Vec<Suspect>, mut out: Vec<Finding>,
+) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    if suspects.is_empty() { return }
+    let wanted = Wanted.of(suspects)
+    let counts = count_repo(p, wanted)?
+    for s in move suspects { if judge(move s, wanted, counts) is .Some(f) { out.push(move f) } }
+}
+
+/// Added lines of the diff, and new files that `git add` hasn't seen yet.
+priv fn check_changes(
+    p: Project, staged: bool, here: str,
+) -> Vec<Finding> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    if !p.is_repo { fail Stop { message: "not in a git repository; name the files or folders to check" } }
+    let results = Results.empty()
+    let scratch = Scratch.new()
+    try {
+        let diff = read_diff(p.root, staged)?
+        let changes = parse_diff(diff.view_of())
+        for file in changes.files {
+            if is_skipped(file.path) || p.settings.excludes(file.path) { continue }
+            let path = shown(p, file.path, here)
+            let backslash = backslash_in(file.path)
+            let before = results.mark()
+            for l in file.added {
+                check_line(diff.view_of()[l.start..l.end], l.number, path, file_kind(file.path), backslash, .Suspects, p.settings.rules, mut scratch, mut results)
+            }
+            if results.mark() == before { continue }
+            let sample = Sample {}
+            for l in file.added { sample.add_line(diff.view_of()[l.start..l.end], backslash, mut scratch) }
+            if sample.is_data() || is_file_generated(std.path.join(p.root, file.path)) { results.rewind(before) }
+        }
+        drop_moved(diff.view_of(), changes.removed, mut results, mut scratch)
+        if !staged {
+            for path in untracked(p.root)? {
+                if is_skipped(path) || p.settings.excludes(path) || is_symlink(std.path.join(p.root, path)) { continue }
+                check_file(std.path.join(p.root, path), path, shown(p, path, here), .Suspects, p.settings.rules, false, mut scratch, mut results)
+            }
+        }
+    } catch { GitError { message } => fail Stop { message } }
+    let Results { certain, suspects } = move results
+    let out = move certain
+    judge_all(p, move suspects, mut out)?
+    out
+}
+
+/// Drops suspects that the same change took out somewhere: the line was edited or moved, so the
+/// word isn't new.
+priv fn drop_moved(diff: [u8], removed: Vec<(u64, u64)>, mut results: Results, mut scratch: Scratch) {
+    if results.suspects.is_empty() || removed.is_empty() { return }
+    let wanted = Wanted.of(results.suspects)
+    let counts = wanted.zeros()
+    for r in removed { wanted.count(diff[r.0..r.1], .Escape, mut scratch, mut counts) }
+    results.suspects.retain { s => wanted.get(counts, s.word) == 0 }
+}
+
+/// Reads and checks one whole file. `named` files are checked even if they are large, generated or
+/// mostly unknown words. Answers whether the file could be read.
+priv fn check_file(
+    file: str, path: str, show: str, depth: Depth, rules: Rules, named: bool, mut scratch: Scratch, mut out: Results,
+) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded(file, if named { 1_000_000_000 } else { MAX_FILE }) catch { std.sys.IoError { .. } => return false }
+    let bytes = data.view_of()
+    if is_binary(bytes) { return true }
+    let kind = file_kind(path)
+    let backslash = backslash_in(path)
+    let before = out.mark()
+    each_line(bytes) { line, number =>
+        check_line(line, number, show, kind, backslash, depth, rules, mut scratch, mut out)
+    }
+    if named || out.mark() == before { return true }
+    let sample = Sample {}
+    each_line(bytes) { line, _number => sample.add_line(line, backslash, mut scratch) }
+    if sample.is_data() || is_generated(bytes) { out.rewind(before) }
+    true
+}
+
+/// A symlink's text belongs to the file it points to.
+priv fn is_symlink(file: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return false }
+    stat.kind is .Symlink
+}
+
+priv fn is_file_generated(file: str) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded(file, 100_000_000) catch { std.sys.IoError { .. } => return false }
+    is_generated(data.view_of())
+}
+
+priv struct Target { file: str, path: str, named: bool }
+
+/// The files under each of `paths`, leaving out what `.gitignore` and the settings leave out.
+priv fn list_files(p: Project, paths: Vec<str>) -> Vec<Target> needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    let out: Vec<Target> = []
+    for given in paths {
+        let stat = std.sys.Fs.stat(given) catch { std.sys.IoError { .. } => fail Stop { message: "$given: no such file or folder" } }
+        if !(stat.kind is .Dir) { out.push(Target { file: given.clone(), path: given.clone(), named: true }); continue }
+        let options = walk.Options.from_strs([given.clone()])
+        options.hidden = true
+        options.global_ignore = walk.resolve_global_ignore_env()
+        let w = walk.Walk.new(move options)
+        while w.next() is .Some(e) {
+            let rel = e.rel.to_str_lossy()
+            if e.kind is .File && !is_skipped(rel) { out.push(Target { file: e.path.to_str_lossy(), path: rel, named: false }) }
+        }
+        for e in w.all_errors() { fail Stop { message: "$e" } }
+    }
+    if !p.settings.exclude.is_empty() {
+        let root = std.path.resolve(p.root) catch { std.sys.IoError { .. } => p.root.clone() }
+        let here = std.path.resolve(".") catch { std.sys.IoError { .. } => root.clone() }
+        out.retain { t => !p.settings.excludes(std.path.relative(root, std.path.join(here, t.file))) }
+    }
+    out
+}
+
+priv struct Done { certain: Vec<Finding>, unread: Vec<str> }
+
+/// Whole files, for known misspellings only.
+priv fn check_paths(p: Project, paths: Vec<str>) -> Vec<Finding> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Stop } {
+    let files = list_files(p, paths)?
+    let all = std.sync.Mutex.new(Done { certain: [], unread: [] })
+    let width = std.num.max(std.tasks.Tasks.width(), 1)
+    std.tasks.for_n_unordered(width, width) { worker =>
+        let results = Results.empty()
+        let unread: Vec<str> = []
+        let scratch = Scratch.new()
+        let i = worker
+        while i < files.len() {
+            let t = files[i]
+            i += width
+            let shown = if t.file.starts_with("./") { t.file[2..t.file.len()].clone() } else { t.file.clone() }
+            if !check_file(t.file, t.path, shown, .CertainOnly, p.settings.rules, t.named, mut scratch, mut results) && t.named { unread.push(t.file.clone()) }
+        }
+        all.with { mut d =>
+            for f in results.certain { d.certain.push(f.clone()) }
+            for f in unread { d.unread.push(f.clone()) }
+        }
+    }
+    let Done { certain, unread } = std.sync.Mutex.into_inner(move all)
+    if !unread.is_empty() { fail Stop { message: "could not read ${unread[0]}" } }
+    certain
+}
+
+/// A line git or a tool adds to a message (`Co-authored-by: ...`), which holds names.
+priv fn is_trailer(line: [u8]) -> bool {
+    let colon = std.bytes.find_byte(line, 0, line.len, ':')
+    if colon == line.len || colon + 1 >= line.len || line[colon + 1] != ' ' { return false }
+    let key = std.text.ascii_lower_str(std.text.from_utf8_lossy(line[0..colon]))
+    key.ends_with("-by") || key.ends_with("-id") || key.ends_with("-session")
+}
+
+priv fn check_message(p: Project, file: str) -> Vec<Finding> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    let data = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => fail Stop { message: "could not read $file" } }
+    let comment = if p.is_repo { comment_char(p.root) } else { "#" }
+    let scissors = "$comment ------------------------ >8 ------------------------"
+    let results = Results.empty()
+    let scratch = Scratch.new()
+    let over = false
+    each_line(data.view_of()) { line, number =>
+        // Below the scissors line, `git commit -v` shows the diff.
+        if std.bytes.starts_with(line, scissors) { over = true }
+        if !over && !std.bytes.starts_with(line, comment) && !is_trailer(line) {
+            check_line(line, number, file, .Docs, .Escape, .Unknowns, p.settings.rules, mut scratch, mut results)
+        }
+    }
+    let Results { certain, suspects } = move results
+    let out = move certain
+    if p.is_repo { judge_all(p, move suspects, mut out)? } else {
+        let wanted = Wanted.of(suspects)
+        let none = wanted.zeros()
+        for s in move suspects { if judge(move s, wanted, none) is .Some(f) { out.push(move f) } }
+    }
+    out
+}
+
+/// Replaces what is in a file. It is opened under its existing name, so a symlink stays one and
+/// permissions stay as they are.
+priv fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let done = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close_quiet(move fd)
+    done?
+}
+
+/// Corrects files in place and returns which findings were corrected.
+priv fn fix_files(findings: Vec<Finding>) -> Vec<bool> needs { std.sys.Fs } fails { Stop } {
+    let done: Vec<bool> = []
+    let i: u64 = 0
+    while i < findings.len() {
+        let path = findings[i].path.clone()
+        let mine: Vec<Finding> = []
+        let fixed: Vec<bool> = []
+        while i < findings.len() && findings[i].path == path {
+            mine.push(findings[i].clone())
+            fixed.push(false)
+            i += 1
+        }
+        if mine.any({ f => is_fixable(f) }) {
+            try {
+                let data = std.sys.Fs.read(path)?
+                let text = apply_fixes(data.view_of(), mine, mut fixed)
+                write_file(path, text.view_of())?
+            } catch { std.sys.IoError { .. } => fail Stop { message: "could not write $path" } }
+        }
+        for f in fixed { done.push(f) }
+    }
+    done
+}
+
+priv fn write(text: str) needs { std.sys.Stdio } {
+    // A closed pipe (`blood-typo | head`) is not worth an error.
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(text) ?? false
+}
+
+priv fn count(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+priv fn check(
+    staged: bool, message: Option<str>, fix: bool, strict: bool, json: bool, paths: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    if (staged && !paths.is_empty()) || (message is .Some(_) && (staged || !paths.is_empty())) {
+        fail Stop { message: "use only one of --staged, --message and PATH" }
+    }
+    if staged && fix { fail Stop { message: "--fix changes files, not what is staged; run `blood-typo --fix`, then `git add`" } }
+    let p = open_project()?
+    let findings: Vec<Finding> = if message is .Some(file) { check_message(p, file)? }
+        else if !paths.is_empty() { check_paths(p, paths)? }
+        else { check_changes(p, staged, current_folder(p))? }
+    findings.sort_by { a, b =>
+        if a.path != b.path { a.path.cmp(b.path) } else if a.line != b.line { a.line.cmp(b.line) } else { a.at.cmp(b.at) }
+    }
+    // The same file can be named twice, as in `blood-typo . src`.
+    findings.dedup_by { a, b => a.path == b.path && a.line == b.line && a.at == b.at }
+    let fixed: Vec<bool> = if fix { fix_files(findings)? } else { [] }
+    let text = ""
+    let certain: u64 = 0
+    let suspected: u64 = 0
+    let corrected: u64 = 0
+    let fixable: u64 = 0
+    for i in 0..findings.len() {
+        let f = findings[i]
+        if fix && fixed[i] { corrected += 1; continue }
+        if f.kind is .Certain { certain += 1 } else { suspected += 1 }
+        if is_fixable(f) { fixable += 1 }
+        text.push(if json { format_json(f) } else { format_finding(f) })
+    }
+    write(text)
+    if !json {
+        if corrected > 0 { std.sys.Stdio.eprintln("corrected ${count(corrected, "misspelling")}") }
+        if certain + suspected > 0 {
+            let hint = if fixable > 0 && !fix { "; `blood-typo --fix` corrects $fixable" } else { "" }
+            std.sys.Stdio.eprintln("$certain certain (A), $suspected suspected (B)$hint; `blood-typo allow WORD` accepts a word")
+        }
+    }
+    if certain > 0 || (strict && suspected > 0) { 1 } else { 0 }
+}
+
+priv fn why(word: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    let p = open_project()?
+    let line: [u8] = word
+    let words: Vec<Word> = []
+    split_line(line, .Command, mut words)
+    if words.is_empty() { fail Stop { message: "`$word` has no word in it that would be checked" } }
+    for w in words {
+        let text: Vec<u8> = []
+        lower_into(line[w.start..w.end], mut text)
+        write(explain(p, std.text.from_utf8_lossy(line[w.start..w.end]), text, line[w.run_start..w.run_end])?)
+    }
+    0
+}
+
+/// Goes through the same steps as a check and says where the word stops.
+priv fn explain(p: Project, shown: str, word: Vec<u8>, run: [u8]) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    let w = word.view_of()
+    if w.len < 3 { return "$shown: passes. Words under 3 letters are not checked.\n" }
+    if is_allowed(p.settings.rules, w, run) { return "$shown: passes. It is on the allowed list in $SETTINGS_FILE.\n" }
+    let fixes = corrections(w, p.settings.rules.locale)
+    if !fixes.is_empty() { return "$shown: type A. It is a known misspelling of ${std.text.join(fixes, " / ")}.\n" }
+    if in_dictionary(w) { return "$shown: passes. It is in the dictionary.\n" }
+    if is_inflected(w) || is_coined(w) { return "$shown: passes. It is not in the dictionary, but it is built from words that are.\n" }
+    let options = neighbours(w)
+    let probe = Suspect {
+        finding: Finding { kind: .Suspected, path: "", line: 0, at: 0, column: 0, word: shown.clone(), fixes: [] },
+        word: word.clone(), options: options.clone(),
+    }
+    let wanted = Wanted.of([move probe])
+    let counts = if p.is_repo { count_repo(p, wanted)? } else { wanted.zeros() }
+    let seen = wanted.get(counts, word)
+    let out = "$shown: not a known misspelling, and not in the dictionary. Seen ${times(seen)} in this repo.\n"
+    let near: Vec<(u64, str)> = []
+    for o in options { near.push((wanted.get(counts, o), std.text.from_utf8_lossy(o.view_of()))) }
+    near.sort_by { a, b => b.0.cmp(a.0) }
+    if near.is_empty() { out.push("  No dictionary word is one edit away.\n") } else {
+        let list: Vec<str> = []
+        for i in 0..std.num.min(near.len(), 3) { list.push("${near[i].1} (${times(near[i].0)})") }
+        out.push("  One edit away: ${std.text.join(list, ", ")}.\n")
+    }
+    let best = if near.is_empty() { 0u64 } else { near[0].0 }
+    if w.len < MIN_SUSPECT { out.push("  In changed lines it passes: words under $MIN_SUSPECT letters are never type B.\n") }
+    else if seen > MAX_SEEN { out.push("  In changed lines it passes: used more than $MAX_SEEN times, it counts as this repo's own word.\n") }
+    else if best >= MIN_RATIO * std.num.max(seen, 1) { out.push("  In changed lines it is type B, unless it looks like a name, is alone in quotes or touches a digit.\n") }
+    else { out.push("  In changed lines it passes: no word one edit away is at least $MIN_RATIO times as common.\n") }
+    out.push(if seen == 0 { "  In a commit message it is type B: the repo doesn't use it either.\n" } else { "  In a commit message it passes: the repo uses it.\n" })
+    out
+}
+
+priv fn allow(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Stop } {
+    if words.is_empty() { fail Stop { message: "name at least one word to allow" } }
+    for w in words {
+        let bytes: [u8] = w
+        for c in bytes { if !is_letter(c) { fail Stop { message: "`$w`: a word can only have the letters a to z; allow each part on its own" } } }
+        if bytes.len == 0 { fail Stop { message: "a word can't be empty" } }
+    }
+    let p = open_project()?
+    let file = std.path.join(p.root, SETTINGS_FILE)
+    try {
+        let before = if std.sys.Fs.exists(file)? { std.sys.Fs.read_text(file)? } else { "" }
+        let after = add_allowed(before, words)?
+        write_file(file, after)?
+    } catch {
+        SettingsError { message } => fail Stop { message: "$file: $message" },
+        _ => fail Stop { message: "could not write $file" },
+    }
+    write("allowed ${std.text.join(words, ", ")} in $file\n")
+    0
+}
+
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    match args {
+        .Check { staged, message, fix, strict, json, paths } => check(staged, message, fix, strict, json, paths)?,
+        .Why { word } => why(word)?,
+        .Allow { words } => allow(words)?,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = cli.parse_versioned<Args>("blood-typo", VERSION, std.os.args()) catch { e => return cli.report(e) }
+        run(args) catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln("blood-typo: $message")
+                2
+            },
+        }
+    }
+}

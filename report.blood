@@ -1,0 +1,79 @@
+/// Prints findings.
+namespace typo
+
+priv fn times(n: u64) -> str { if n == 1 { "1 time" } else { "$n times" } }
+
+/// `src/cache.go:41:12  A  recieve -> receive`
+pub fn format_finding(f: Finding) -> str {
+    let letter = if f.kind is .Certain { "A" } else { "B" }
+    let line = "${f.path}:${f.line}:${f.column}  $letter  ${f.word}"
+    if !f.fixes.is_empty() {
+        line.push(" -> ")
+        line.push(std.text.join(f.fixes, " / "))
+        if !(f.kind is .Certain) { line.push("?") }
+    }
+    match f.kind {
+        .Certain => {},
+        .Suspected => line.push("  (seen ${times(f.seen)}, \"${f.fixes[0]}\" ${times(f.fix_seen)})"),
+        .Unknown => line.push("  (not in the dictionary or this repo)"),
+    }
+    line.push("\n")
+    line
+}
+
+pub fn format_json(f: Finding) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"path\":")
+    std.json.push_str(mut out, f.path)
+    out.push_str(",\"line\":${f.line},\"column\":${f.column},\"type\":\"${if f.kind is .Certain { "A" } else { "B" }}\",\"word\":")
+    std.json.push_str(mut out, f.word)
+    out.push_str(",\"corrections\":[")
+    for i in 0..f.fixes.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, f.fixes[i])
+    }
+    out.push_str("]")
+    if !(f.kind is .Certain) { out.push_str(",\"seen\":${f.seen},\"correction_seen\":${f.fix_seen}") }
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+/// Whether `--fix` may correct this without asking: one correction, and only letters, so that it
+/// can't break a string or an identifier (`doesnt -> doesn't` can).
+pub fn is_fixable(f: Finding) -> bool {
+    if !(f.kind is .Certain) || f.fixes.len() != 1 { return false }
+    let fix: [u8] = f.fixes[0]
+    for c in fix { if !is_letter(c) { return false } }
+    true
+}
+
+/// `data` with every fixable finding corrected, and how many were. `findings` are all for this
+/// file and sorted by position. One whose word is no longer there is left alone.
+pub fn apply_fixes(data: [u8], findings: Vec<Finding>, mut fixed: Vec<bool>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len + 64)
+    let next: u64 = 0
+    let copied: u64 = 0
+    let start: u64 = 0
+    let line: u64 = 1
+    while next < findings.len() {
+        while next < findings.len() && findings[next].line == line {
+            let f = findings[next]
+            let at = start + f.at
+            let word: [u8] = f.word
+            if is_fixable(f) && at >= copied && at + word.len <= data.len && std.bytes.eq(data[at..at + word.len], word) {
+                for c in data[copied..at] { out.push(c) }
+                let fix: [u8] = f.fixes[0]
+                for c in fix { out.push(c) }
+                copied = at + word.len
+                fixed[next] = true
+            }
+            next += 1
+        }
+        if start >= data.len { break }
+        start = std.bytes.find_byte(data, start, data.len, '\n') + 1
+        if start > data.len { break }
+        line += 1
+    }
+    for c in data[copied..data.len] { out.push(c) }
+    out
+}

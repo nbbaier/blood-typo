@@ -1,0 +1,162 @@
+/// Unit tests for the pure parts. `tests/run.sh` covers the program as a whole.
+namespace typo
+
+priv fn split(text: str, backslash: Backslash) -> str {
+    let line: [u8] = text
+    let words: Vec<Word> = []
+    split_line(line, backslash, mut words)
+    let out: Vec<str> = []
+    for w in words { out.push(std.text.from_utf8_lossy(line[w.start..w.end])) }
+    std.text.join(out, " ")
+}
+
+test "identifiers split at case, digits and punctuation" {
+    assert split("parseHTMLTokens", .Escape) == "parse HTML Tokens"
+    assert split("snake_case kebab-case", .Escape) == "snake case kebab case"
+    assert split("camelCase2Thing", .Escape) == "camel Case Thing"
+    assert split("UPDATEs of URLs, IDs", .Escape) == "UPDATE of URL ID"
+    assert split("aB", .Escape) == "a B"
+}
+
+test "what isn't language is left out" {
+    assert split("see https://exmaple.com/a_b?c=recieve now", .Escape) == "see now"
+    assert split("[link](https://exmaple.com/x) after", .Escape) == "link after"
+    assert split("mail jon.smtih@exmaple.com now", .Escape) == "mail now"
+    assert split("commit deadbeef1 and 7f9a6e5d0", .Escape) == "commit and"
+    assert split("id 123e4567-e89b-12d3-a456-426614174000 ok", .Escape) == "id ok"
+    assert split("key dGhpcyBpcyBhIHRlc3Qgb2YgdGhlIDEyMzQ1Njc4OTA= ok", .Escape) == "key ok"
+    assert split("color #fedcba ok", .Escape) == "color ok"
+    assert split("@decorator stays", .Escape) == "decorator stays"
+}
+
+test "escapes don't stick to the word after them" {
+    assert split("Hello\\nWorld\\tagain", .Escape) == "Hello World again"
+    assert split("a\\\\outside", .Escape) == "a outside"
+    assert split("\\x1b[31mred\\x1b[0m", .Escape) == "red"
+    assert split("\\u00e9tude \\u{1F600}smile", .Escape) == "tude smile"
+    assert split("\\033[1;32mgreen", .Escape) == "green"
+    assert split("\\textit{word}", .Command) == "textit word"
+    assert split("[message]", .Escape) == "message"
+}
+
+test "words with accents are left alone, typographic marks are not letters" {
+    assert split("café naïve ok", .Escape) == "ok"
+    assert split("it’s “quoted” — here…", .Escape) == "it s quoted here"
+    assert split("日本語text ok", .Escape) == "ok"
+    assert split("🎉party", .Escape) == "party"
+}
+
+test "word lists" {
+    assert is_misspelling("recieve", .Any)
+    assert corrections("recieve", .Any) == ["receive"]
+    assert !is_misspelling("receive", .Any)
+    assert in_dictionary("receive") && in_dictionary("lib") && !in_dictionary("recieve")
+    assert corrections("colour", .Any).is_empty()
+    assert corrections("colour", .American) == ["color"]
+    assert corrections("color", .British) == ["colour"]
+    assert corrections("color", .American).is_empty()
+}
+
+test "every list entry can be found" {
+    // The first and last word of every bucket exercise both ends of the search.
+    for list in [WORDS, KNOWN] {
+        let bytes: [u8] = list
+        let start: u64 = 0
+        let n: u64 = 0
+        assert bytes.len > 1_000_000
+        while start < bytes.len {
+            let end = std.bytes.find_byte(bytes, start, bytes.len, '\n')
+            let comma = std.bytes.find_byte(bytes, start, end, ',')
+            if n % 97 == 0 || end + 1 == bytes.len {
+                assert (std.text.from_utf8_lossy(bytes[start..comma]), in_dictionary(bytes[start..comma]) || is_misspelling(bytes[start..comma], .Any)) == (std.text.from_utf8_lossy(bytes[start..comma]), true)
+            }
+            start = end + 1
+            n += 1
+        }
+    }
+}
+
+test "words built from dictionary words" {
+    for w in ["favorited", "triaged", "deserialised", "preloader", "requeue"] { assert is_inflected(w) }
+    for w in ["nbytes", "lockfile", "langp", "linkjs", "verif"] { assert is_coined(w) }
+    for w in ["expsensive", "regadless", "scehma", "defiinitions", "siibling", "inhierit"] { assert !is_inflected(w) && !is_coined(w) }
+}
+
+test "neighbours are one edit away" {
+    let near: Vec<str> = []
+    for n in neighbours("scehma") { near.push(std.text.from_utf8_lossy(n.view_of())) }
+    assert near.contains("schema")
+    assert !near.contains("scehma")
+}
+
+test "corrections follow the case of the word" {
+    assert match_case("receive", "recieve") == "receive"
+    assert match_case("receive", "Recieve") == "Receive"
+    assert match_case("receive", "RECIEVE") == "RECEIVE"
+    assert match_case("doesn't", "DOESNT") == "DOESN'T"
+}
+
+priv fn found(text: str, kind: FileKind, depth: Depth, rules: Rules) -> (u64, u64) {
+    let results = Results.empty()
+    let scratch = Scratch.new()
+    each_line(text) { line, n => check_line(line, n, "x", kind, .Escape, depth, rules, mut scratch, mut results) }
+    (results.certain.len(), results.suspects.len())
+}
+
+test "what is reported depends on the kind of check" {
+    let none = Rules.empty()
+    assert found("we recieve the scehma", .Docs, .CertainOnly, none) == (1, 0)
+    assert found("we recieve the scehma", .Docs, .Suspects, none) == (1, 1)
+    assert found("ask Scehma about it", .Docs, .Suspects, none) == (0, 0)
+    assert found("import x from \"scehma\";", .Code, .Suspects, none) == (0, 0)
+    assert found("the vertica… and vertica...", .Docs, .Suspects, none) == (0, 0)
+    assert found("target\\release\\x.exe", .Code, .Suspects, none) == (0, 0)
+    assert found("secur32", .Code, .Suspects, none) == (0, 0)
+    let allow = Rules.empty()
+    allow.allow.insert("recieve")
+    allow.allow.insert("parsehtlm")
+    assert found("Recieve parseHtlm", .Code, .CertainOnly, allow) == (0, 0)
+}
+
+priv const DIFF_TEXT: str = "diff --git a/a b.txt b/a b.txt\n--- a/a b.txt\t\n+++ b/a b.txt\t\n@@ -1,2 +1 @@ fn x() {\n--- old\n-old two\n+++ new\n@@ -9,0 +8,2 @@\n+eight\r\n+nine\n\\ No newline at end of file\ndiff --git a/gone b/gone\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+
+test "added lines come out of a diff with their numbers" {
+    let bytes: [u8] = DIFF_TEXT
+    let c = parse_diff(bytes)
+    assert c.files.len() == 1
+    assert c.files[0].path == "a b.txt"
+    let got: Vec<str> = []
+    for a in c.files[0].added { got.push("${a.number}:${std.text.from_utf8_lossy(bytes[a.start..a.end])}") }
+    assert got == ["1:++ new", "8:eight", "9:nine"]
+    assert c.removed.len() == 3
+    assert new_path("+++ \"b/q\\\"uo\\303\\251.txt\"") == .Some("q\"uoé.txt")
+}
+
+test "settings" {
+    let s = parse_settings("allow = [\"MGitStatus\"]\nexclude = [\"testdata/**\", \"*.svg\", \"gen\"]\nlocale = \"en-gb\"\n")?
+    assert s.rules.allow.contains("mgitstatus")
+    assert s.rules.locale is .British
+    assert s.excludes("testdata/a/b.txt") && s.excludes("docs/x.svg") && s.excludes("gen/a.go")
+    assert !s.excludes("src/main.go")
+    for bad in ["alow = []", "locale = \"fr\"", "allow = \"x\"", "allow = [1]", "x ="] {
+        assert (try parse_settings(bad)).ok() is .None
+    }
+}
+
+test "allowing a word keeps the rest of the file" {
+    assert add_allowed("", ["Blood"])?.trim() == "allow = [\"blood\"]"
+    let after = add_allowed("# mine\nlocale = \"en\"\nallow = [\"b\"] # words\n", ["a", "B"])?
+    assert after.contains("# mine") && after.contains("# words") && after.contains("[\"a\", \"b\"]")
+}
+
+test "fixes land where they were found" {
+    let text = "héllo recieve\r\nRecieve recieve loggin\n"
+    let results = Results.empty()
+    let scratch = Scratch.new()
+    each_line(text) { line, n => check_line(line, n, "x", .Docs, .Escape, .CertainOnly, Rules.empty(), mut scratch, mut results) }
+    assert results.certain[0].column == 7
+    let fixed: Vec<bool> = [false, false, false, false]
+    let out = apply_fixes(text, results.certain, mut fixed)
+    assert std.text.from_utf8_lossy(out.view_of()) == "héllo receive\r\nReceive receive loggin\n"
+    assert fixed == [true, true, true, false]
+}

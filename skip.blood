@@ -1,0 +1,70 @@
+/// Which files are worth checking.
+namespace typo
+
+/// What kind of text a file holds.
+@derive(Eq, Show, Copy)
+pub enum FileKind { Docs, Code }
+
+/// A line longer than this in code is generated or data.
+pub const MAX_CODE_LINE: u64 = 2000
+/// Paragraphs in docs are often one long line.
+pub const MAX_DOCS_LINE: u64 = 20_000
+/// Files over this size are data, not something anyone typed.
+pub const MAX_FILE: u64 = 1_000_000
+
+/// Folders of copied, built or generated files, and test data.
+priv fn is_skipped_folder(name: [u8]) -> bool {
+    for f in [
+        "node_modules", "vendor", "third_party", "dist", "build", "fixtures", "testdata", "snapshots",
+        "__snapshots__", ".git", ".jj", ".next", ".yarn", ".venv", ".wrangler", ".obsidian", "target",
+    ] {
+        if std.bytes.eq(name, f) { return true }
+    }
+    false
+}
+
+priv fn is_skipped_name(name: str) -> bool {
+    let n = std.text.lower(name)
+    for exact in ["go.sum", "go.mod", "pnpm-lock.yaml", "package-lock.json", "bun.lockb", "blood-typo.toml", "typos.toml", "_typos.toml", ".typos.toml"] {
+        if n == exact { return true }
+    }
+    // Legal text is copied as it is. `license-check.sh` is code.
+    for start in ["license", "licence", "copying", "third-party"] {
+        if n.starts_with(start) && (!n.contains(".") || n.ends_with(".md") || n.ends_with(".txt")) { return true }
+    }
+    // Data, generated files and formats that are mostly markup.
+    for end in [
+        ".lock", ".sum", ".svg", ".csv", ".tsv", ".map", ".min.js", ".min.css", ".html", ".htm", ".ipynb",
+        ".json", ".jsonl", ".xml", ".sql", ".bib", ".snap", ".patch", ".diff", ".pem", ".key", ".crt", ".log",
+        ".po", ".pot", ".xcstrings", ".strings", ".ics", ".dic", ".aff",
+    ] {
+        if n.ends_with(end) { return true }
+    }
+    false
+}
+
+/// Whether `path` (relative to the repository) is left out unless it is named on the command line.
+pub fn is_skipped(path: str) -> bool {
+    let parts = path.split("/")
+    let last = parts.len() - 1
+    for i in 0..last { if is_skipped_folder(parts[i]) { return true } }
+    is_skipped_name(parts[last])
+}
+
+pub fn file_kind(path: str) -> FileKind {
+    let n = std.text.lower(path)
+    for end in [".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc", ".org", ".tex", ".typ"] {
+        if n.ends_with(end) { return .Docs }
+    }
+    .Code
+}
+
+pub fn backslash_in(path: str) -> Backslash {
+    for end in [".tex", ".sty", ".cls", ".latex", ".lua"] { if path.ends_with(end) { return .Command } }
+    .Escape
+}
+
+/// Whether `data` looks like a program or an image rather than text.
+pub fn is_binary(data: [u8]) -> bool {
+    std.bytes.find_byte(data, 0, std.num.min(data.len, 4000), 0) < std.num.min(data.len, 4000)
+}

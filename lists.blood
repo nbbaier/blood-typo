@@ -1,0 +1,175 @@
+/// Lookups in the word lists that are compiled into the program. Each list is one long sorted
+/// string, searched in place, so there is nothing to load when the program starts.
+namespace typo
+
+/// Which spellings to accept where American and British English differ.
+@derive(Eq, Show, Copy)
+pub enum Locale { Any, American, British }
+
+/// The bucket of [[KNOWN_INDEX]] and friends that holds words starting with `a` and `b`.
+@overflow(wrap)
+priv fn bucket(word: [u8]) -> u64 { (word[0] - 'a').to_u64() * 26 + (word[1] - 'a').to_u64() }
+
+/// Finds the line that starts with `word` and returns what follows the word, without the line end:
+/// `""`, or `,first,second`. `word` must be at least two lowercase ASCII letters.
+priv fn lookup(list: [u8], index: [u32], word: [u8]) -> Option<(u64, u64)> {
+    let b = bucket(word)
+    let lo = index[b].to_u64()
+    let hi = index[b + 1].to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = mid
+        while start > lo && list[start - 1] != '\n' { start -= 1 }
+        let i = start
+        let k: u64 = 0
+        // `,` and the line end both sort before every letter.
+        while k < word.len && list[i] == word[k] { i += 1; k += 1 }
+        if k == word.len && (list[i] == '\n' || list[i] == ',') {
+            let end = i
+            while list[end] != '\n' { end += 1 }
+            return .Some((i, end))
+        }
+        if k < word.len && list[i] < word[k] {
+            while list[i] != '\n' { i += 1 }
+            lo = i + 1
+        } else {
+            hi = start
+        }
+    }
+    .None
+}
+
+/// Whether the dictionary has `word` (lowercase ASCII).
+pub fn in_dictionary(word: [u8]) -> bool {
+    word.len >= 2 && lookup(WORDS, WORDS_INDEX, word) is .Some(_)
+}
+
+/// The corrections for a known misspelling, or an empty list when `word` isn't one.
+pub fn corrections(word: [u8], locale: Locale) -> Vec<str> {
+    if word.len < 2 { return [] }
+    let known: [u8] = KNOWN
+    if lookup(known, KNOWN_INDEX, word) is .Some(found) {
+        return std.text.from_utf8_lossy(known[found.0 + 1..found.1]).split(",")
+    }
+    if locale is .Any { return [] }
+    let variants: [u8] = VARIANTS
+    let .Some(found) = lookup(variants, VARIANTS_INDEX, word) else { return [] }
+    // `us,color`: not an American spelling, use `color`.
+    let parts = std.text.from_utf8_lossy(variants[found.0 + 1..found.1]).split(",")
+    let wanted = if locale is .American { "us" } else { "gb" }
+    if parts[0] == wanted { [parts[1].clone()] } else { [] }
+}
+
+/// `false` when `word` is certainly not in [[KNOWN]]; nearly every word stops here.
+@overflow(wrap)
+priv fn may_be_known(word: [u8]) -> bool {
+    let h: u32 = 0x811C9DC5
+    for c in word { h = (h ^ c.to_u32()) * 0x01000193 }
+    h = (h ^ (h >> 15)) & 0xFFFFF
+    (KNOWN_FILTER[(h >> 6).to_u64()] >> (h & 63).to_u64()) & 1 == 1
+}
+
+/// Whether [[corrections]] would find anything; it allocates nothing, so it can run on every word.
+pub fn is_misspelling(word: [u8], locale: Locale) -> bool {
+    if word.len < 2 { return false }
+    if may_be_known(word) && lookup(KNOWN, KNOWN_INDEX, word) is .Some(_) { return true }
+    if locale is .Any { return false }
+    !corrections(word, locale).is_empty()
+}
+
+/// Whether `word` is a dictionary word with a common ending or beginning added (`favorited`,
+/// `preloader`), or a British spelling of one.
+pub fn is_inflected(word: [u8]) -> bool {
+    let n = word.len
+    if in_dictionary(word) { return true }
+    for ending in ["s", "d", "ed", "r", "er", "ers", "ing", "able", "ly", "ness", "ish", "like", "less"] {
+        let e: [u8] = ending
+        if n < e.len + 3 || !std.bytes.ends_with(word, e) { continue }
+        let base = word[0..n - e.len]
+        if in_dictionary(base) || in_dictionary_with(base, 'e') { return true }
+    }
+    if in_dictionary_with(word, 's') { return true }
+    for beginning in ["un", "re", "de", "pre", "non", "sub", "mis", "co", "multi", "auto", "over", "anti", "inter", "meta"] {
+        let b: [u8] = beginning
+        if n < b.len + 4 || !std.bytes.starts_with(word, b) { continue }
+        if in_dictionary(word[b.len..n]) { return true }
+    }
+    let american = word.to_vec()
+    for i in 1..n - 1 {
+        if word[i - 1] == 'i' && word[i] == 's' { american[i] = 'z' }
+    }
+    in_dictionary(american.view_of())
+}
+
+/// Whether `word` looks like a name someone made in code: a dictionary word with a one-letter tag
+/// (`nbytes`, `langp`) or a short suffix (`linkjs`), one cut short (`verif`), or two of them
+/// joined (`lockfile`).
+pub fn is_coined(word: [u8]) -> bool {
+    let n = word.len
+    if in_dictionary(word[1..n]) || in_dictionary(word[0..n - 1]) { return true }
+    let letters: [u8] = "abcdefghijklmnopqrstuvwxyz"
+    for c in letters { if in_dictionary_with(word, c) { return true } }
+    for suffix in ["js", "ts", "py", "db", "id", "fs", "io", "ui", "os"] {
+        let e: [u8] = suffix
+        if n >= e.len + 3 && std.bytes.ends_with(word, e) && in_dictionary(word[0..n - 2]) { return true }
+    }
+    is_joined(word)
+}
+
+priv fn in_dictionary_with(word: [u8], last: u8) -> bool {
+    let longer = word.to_vec()
+    longer.push(last)
+    in_dictionary(longer.view_of())
+}
+
+priv fn is_joined(word: [u8]) -> bool {
+    let n = word.len
+    let cut: u64 = 3
+    while cut + 3 <= n {
+        if in_dictionary(word[0..cut]) && in_dictionary(word[cut..n]) { return true }
+        cut += 1
+    }
+    false
+}
+
+/// Every dictionary word one edit away: a letter dropped, added, changed, or two swapped.
+pub fn neighbours(word: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let n = word.len
+    let letters: [u8] = "abcdefghijklmnopqrstuvwxyz"
+    let buf: Vec<u8> = []
+    for i in 0..n + 1 {
+        for c in letters {
+            build(word[0..i], c, word[i..n], mut buf)
+            keep(buf, word, mut out)
+        }
+        if i == n { break }
+        for c in letters {
+            build(word[0..i], c, word[i + 1..n], mut buf)
+            keep(buf, word, mut out)
+        }
+        buf.clear()
+        for k in 0..n { if k != i { buf.push(word[k]) } }
+        keep(buf, word, mut out)
+        if i + 1 < n {
+            build(word[0..i], word[i + 1], word[i + 1..n], mut buf)
+            buf[i + 1] = word[i]
+            keep(buf, word, mut out)
+        }
+    }
+    out
+}
+
+priv fn build(before: [u8], c: u8, after: [u8], mut buf: Vec<u8>) {
+    buf.clear()
+    for x in before { buf.push(x) }
+    buf.push(c)
+    for x in after { buf.push(x) }
+}
+
+priv fn keep(candidate: Vec<u8>, word: [u8], mut out: Vec<Vec<u8>>) {
+    let c = candidate.view_of()
+    if std.bytes.eq(c, word) || !in_dictionary(c) { return }
+    for have in out { if std.bytes.eq(have.view_of(), c) { return } }
+    out.push(candidate.clone())
+}
